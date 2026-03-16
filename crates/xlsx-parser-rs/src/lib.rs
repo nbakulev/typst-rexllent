@@ -13,6 +13,23 @@ use data_structures::*;
 use utils::*;
 use worksheet_utils::*;
 
+/// Returns a TOML-encoded list of sheet names from the workbook.
+#[wasm_export]
+pub fn get_sheets(bytes: &[u8]) -> Result<String, String> {
+    let file = Cursor::new(bytes);
+    let book: Spreadsheet = reader::xlsx::read_reader(file, true)
+        .map_err(|e| format!("Failed to read Excel file: {}", e))?;
+
+    let names: Vec<String> = book
+        .get_sheet_collection()
+        .iter()
+        .map(|s| s.get_name().to_string())
+        .collect();
+
+    let wrapper = SheetList { sheets: names };
+    toml::to_string(&wrapper).map_err(|e| format!("Failed to serialize sheet list: {}", e))
+}
+
 #[wasm_export]
 pub fn to_typst(
     bytes: &[u8],
@@ -23,6 +40,8 @@ pub fn to_typst(
     parse_bg_color: &[u8],
     parse_font_style: &[u8],
     columns: &[u8],
+    row_range: &[u8],
+    skip_hidden: &[u8],
 ) -> Result<String, String> {
     // Parse arguments from byte arrays
     let sheet_index_str =
@@ -35,6 +54,12 @@ pub fn to_typst(
     let parse_font_style = parse_arg::<bool>(parse_font_style, "parse_font_style")?;
     let columns_str =
         str::from_utf8(columns).map_err(|e| format!("Failed to parse columns: {}", e))?;
+    let row_range_str =
+        str::from_utf8(row_range).map_err(|e| format!("Failed to parse row_range: {}", e))?;
+    let skip_hidden = parse_arg::<bool>(skip_hidden, "skip_hidden")?;
+
+    // Parse row range (format: "start,end" or empty for all rows)
+    let (row_start, row_end) = parse_row_range(row_range_str)?;
 
     // Parse columns if provided
     let selected_columns = if columns_str.is_empty() {
@@ -68,6 +93,9 @@ pub fn to_typst(
         parse_bg_color,
         parse_font_style,
         selected_columns.as_ref(),
+        row_start,
+        row_end,
+        skip_hidden,
     )?;
 
     // Convert to TOML
@@ -86,6 +114,28 @@ where
         .map_err(|e| format!("Failed to parse {}: {}", arg_name, e))?
         .parse()
         .map_err(|e| format!("Failed to parse {}: {}", arg_name, e))
+}
+
+// Parse row range specification like "2,50" into (Some(2), Some(50))
+fn parse_row_range(row_range_str: &str) -> Result<(Option<u32>, Option<u32>), String> {
+    if row_range_str.is_empty() {
+        return Ok((None, None));
+    }
+    let parts: Vec<&str> = row_range_str.split(',').collect();
+    if parts.len() != 2 {
+        return Err(format!("Invalid row range format: '{}'. Expected 'start,end'.", row_range_str));
+    }
+    let start = parts[0].trim().parse::<u32>()
+        .map_err(|e| format!("Invalid row range start: {}", e))?;
+    let end = parts[1].trim().parse::<u32>()
+        .map_err(|e| format!("Invalid row range end: {}", e))?;
+    if start < 1 {
+        return Err("Row range start must be >= 1".to_string());
+    }
+    if end < start {
+        return Err(format!("Row range end ({}) must be >= start ({})", end, start));
+    }
+    Ok((Some(start), Some(end)))
 }
 
 // Parse columns specification like "A,C,F" into column numbers
@@ -127,24 +177,54 @@ fn build_table_data(
     parse_bg_color: bool,
     parse_font_style: bool,
     selected_columns: Option<&Vec<u32>>,
+    row_start: Option<u32>,
+    row_end: Option<u32>,
+    skip_hidden: bool,
 ) -> Result<TableData, String> {
     let (max_col, max_row) = get_table_dimensions(worksheet)?;
 
-    // Filter columns if specified
+    // Determine effective row range
+    let effective_row_start = row_start.unwrap_or(1);
+    let effective_row_end = row_end.unwrap_or(max_row).min(max_row);
+
+    // Collect hidden rows and columns
+    let hidden_rows = if skip_hidden {
+        get_hidden_rows(worksheet, effective_row_end)
+    } else {
+        std::collections::HashSet::new()
+    };
+    let hidden_cols = if skip_hidden {
+        get_hidden_columns(worksheet, max_col)
+    } else {
+        std::collections::HashSet::new()
+    };
+
+    // Filter columns if specified, also excluding hidden columns
     let (effective_max_col, column_mapping) = if let Some(cols) = selected_columns {
-        let _max_selected = cols.iter().max().copied().unwrap_or(max_col);
-        let mapping: Vec<u32> = cols.clone();
-        (mapping.len() as u32, Some(mapping))
+        let filtered: Vec<u32> = if skip_hidden {
+            cols.iter().copied().filter(|c| !hidden_cols.contains(c)).collect()
+        } else {
+            cols.clone()
+        };
+        (filtered.len() as u32, Some(filtered))
+    } else if skip_hidden && !hidden_cols.is_empty() {
+        let visible_cols: Vec<u32> = (1..=max_col).filter(|c| !hidden_cols.contains(c)).collect();
+        (visible_cols.len() as u32, Some(visible_cols))
     } else {
         (max_col, None)
     };
+
+    // Count visible rows for dimensions
+    let visible_row_count = (effective_row_start..=effective_row_end)
+        .filter(|r| !hidden_rows.contains(r))
+        .count() as u32;
 
     let mut table_data = TableData {
         dimensions: TableDimensions {
             columns: Vec::new(),
             rows: Vec::new(),
             max_columns: Some(effective_max_col),
-            max_rows: Some(max_row),
+            max_rows: Some(visible_row_count),
         },
         rows: Vec::new(),
         merged_cells: Vec::new(),
@@ -158,15 +238,28 @@ fn build_table_data(
         *properties.get_default_column_width(),
         column_mapping.as_ref(),
     );
-    table_data.dimensions.rows =
-        get_row_heights(worksheet, max_row, *properties.get_default_row_height());
 
-    // Process merged cells
+    // Get row heights only for visible rows in range
+    let all_row_heights = get_row_heights(worksheet, effective_row_end, *properties.get_default_row_height());
+    table_data.dimensions.rows = (effective_row_start..=effective_row_end)
+        .filter(|r| !hidden_rows.contains(r))
+        .map(|r| all_row_heights[(r - 1) as usize])
+        .collect();
+
+    // Process merged cells (only those within our row range and not hidden)
     for merge_cell in worksheet.get_merge_cells() {
         let range = merge_cell.get_range().to_string();
         let (start, end) = parse_merge_range(&range);
         let (start_col, start_row) = parse_cell_reference(&start);
         let (end_col, end_row) = parse_cell_reference(&end);
+
+        // Skip merged cells entirely outside our range or in hidden rows/cols
+        if end_row < effective_row_start || start_row > effective_row_end {
+            continue;
+        }
+        if skip_hidden && hidden_cols.contains(&start_col) {
+            continue;
+        }
 
         table_data.merged_cells.push(MergedCell {
             range,
@@ -186,7 +279,8 @@ fn build_table_data(
         worksheet,
         book,
         &mut table_data,
-        max_row,
+        effective_row_start,
+        effective_row_end,
         max_col,
         parse_alignment,
         parse_border,
@@ -194,6 +288,7 @@ fn build_table_data(
         parse_font_style,
         selected_columns,
         &column_mapping,
+        &hidden_rows,
     )?;
 
     Ok(table_data)
@@ -204,7 +299,8 @@ fn process_rows(
     worksheet: &umya_spreadsheet::Worksheet,
     book: &Spreadsheet,
     table_data: &mut TableData,
-    max_row: u32,
+    row_start: u32,
+    row_end: u32,
     max_col: u32,
     parse_alignment: bool,
     parse_border: bool,
@@ -212,11 +308,18 @@ fn process_rows(
     parse_font_style: bool,
     _selected_columns: Option<&Vec<u32>>,
     column_mapping: &Option<Vec<u32>>,
+    hidden_rows: &std::collections::HashSet<u32>,
 ) -> Result<(), String> {
-    for row_num in 1..=max_row {
+    let mut new_row_num: u32 = 0;
+    for row_num in row_start..=row_end {
+        // Skip hidden rows
+        if hidden_rows.contains(&row_num) {
+            continue;
+        }
+        new_row_num += 1;
         let row = worksheet.get_collection_by_row(&row_num);
         let mut row_data = RowData {
-            row_number: row_num,
+            row_number: new_row_num,
             cells: Vec::new(),
         };
 

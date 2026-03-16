@@ -1,1 +1,1 @@
-#import "mod.typ": xlsx-parser, spreet-parser
+#import "mod.typ": xlsx-parser, xlsx-sheets, spreet-parser

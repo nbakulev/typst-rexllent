@@ -2,19 +2,19 @@
 
 #let p = plugin("rexllent.wasm")
 
-// 处理RGB颜色转换
+// RGB color conversion
 #let to-rgb(color) = {
   if color == none { return none }
   rgb(color)
 }
 
-// 处理尺寸转换
+// Size conversion
 #let to-size(value, unit) = {
   if value == none or value == 0.0 { return auto }
   eval(str(value) + unit)
 }
 
-// 创建文本样式
+// Apply text styling
 #let apply-text-style(content, font) = {
   if font == none { return content }
 
@@ -32,7 +32,7 @@
   return styled
 }
 
-// 处理单元格对齐方式
+// Process cell alignment
 #let process-alignment(alignment) = {
   if alignment == none { return none }
 
@@ -41,7 +41,6 @@
     align.push(alignment.horizontal)
   }
   if alignment.vertical != "default" {
-    // 垂直居中在typst中用"horizon"表示
     let v_align = if alignment.vertical == "center" { "horizon" } else { alignment.vertical }
     align.push(v_align)
   }
@@ -52,7 +51,7 @@
   return none
 }
 
-// 辅助函数：创建单元格内容和样式
+// Helper: create cell content and style args
 #let create_cell_content(cell, formatted-cell, eval-as-markup: false) = {
   let content = if (
     formatted-cell and cell.format != "General" and cell.data_type == "n"
@@ -78,12 +77,10 @@
   let style = cell.style
   let cell_args = (:)
 
-  // 处理字体样式
   if style.keys().contains("font") and style.font != none {
     content = apply-text-style(content, style.font)
   }
 
-  // 处理对齐
   if style.keys().contains("alignment") {
     let align = process-alignment(style.alignment)
     if align != none {
@@ -91,7 +88,6 @@
     }
   }
 
-  // 处理边框
   if style.keys().contains("border") and style.border != none {
     let stroke_args = (:)
     for (border, value) in style.border {
@@ -104,7 +100,6 @@
     }
   }
 
-  // 处理填充
   if style.keys().contains("color") {
     let fill = to-rgb(style.color)
     if fill != none {
@@ -123,15 +118,13 @@
   parse-stroke: true,
   parse-formatted-cell: false,
   eval-as-markup: false,
+  cell-transform: none,
   ..args,
 ) = {
-  // 解析维度信息
   let dims = data.dimensions
 
-  // 创建表格参数
   let table_args = (:)
 
-  // 设置列宽和行高
   if dims.columns != none and dims.rows != none {
     let columns = dims.columns.map(c => if c != 0.0 { eval(str(c * 0.1) + "in") } else { auto })
     let rows = dims.rows.map(r => if r != 0.0 { eval(str(r) + "pt") } else { auto })
@@ -146,10 +139,9 @@
       table_args.insert("rows", dims.max_rows)
     }
   }
-  // 创建合并单元格映射
+  // Build merged cells map
   let merged = (:)
   for mc in data.merged_cells {
-    // 记录所有被合并的单元格位置
     for r in range(mc.start.row, mc.end.row + 1) {
       for c in range(mc.start.column, mc.end.column + 1) {
         let key = str(r) + "," + str(c)
@@ -165,25 +157,21 @@
     }
   }
 
-  // 处理每一行
+  // Process rows
   let cells = ()
   let header_cells = ()
   for row in data.rows {
-    // 创建单元格映射，方便快速查找
     let cell_map = (:)
     for cell in row.cells {
       cell_map.insert(str(cell.column), cell)
     }
 
-    // 处理这一行的每一列
     for col in range(1, dims.max_columns + 1) {
       let pos_key = str(row.row_number) + "," + str(col)
 
-      // 检查是否是被合并的单元格
       if merged.at(pos_key, default: none) != none {
         let merge_info = merged.at(pos_key)
         if merge_info.is_start {
-          // 是合并单元格的起始点，创建带合并属性的单元格
           let cell = cell_map.at(str(col), default: none)
           if cell == none { continue }
 
@@ -192,8 +180,11 @@
             colspan: merge_info.colspan,
           )
 
-          // 处理样式和内容
           let (_cell_args, content) = create_cell_content(cell, parse-formatted-cell, eval-as-markup: eval-as-markup)
+          // Apply cell-transform callback if provided
+          if cell-transform != none {
+            content = (cell-transform)(row.row_number, col, content)
+          }
           cell_args += _cell_args
           if row.row_number == 1 and parse-header {
             header_cells.push(table.cell(..cell_args)[#content])
@@ -201,21 +192,22 @@
             cells.push(table.cell(..cell_args)[#content])
           }
         }
-        // 如果不是起始点，跳过这个单元格
         continue
       }
 
-      // 处理普通单元格
       let cell = cell_map.at(str(col), default: none)
       if cell != none {
         let (_cell_args, content) = create_cell_content(cell, parse-formatted-cell, eval-as-markup: eval-as-markup)
+        // Apply cell-transform callback if provided
+        if cell-transform != none {
+          content = (cell-transform)(row.row_number, col, content)
+        }
         if row.row_number == 1 and parse-header {
           header_cells.push(table.cell(.._cell_args)[#content])
         } else {
           cells.push(table.cell(.._cell_args)[#content])
         }
       } else {
-        // 空单元格
         if parse-stroke {
           if row.row_number == 1 and parse-header {
             header_cells.push(table.cell(stroke: none)[#none])
@@ -238,6 +230,20 @@
   }
 }
 
+/// Returns an array of sheet names from the xlsx file.
+///
+/// - xlsx (bytes): Pass the xlsx file content by `read("path/to/file.xlsx", encoding: none)`.
+/// -> array
+#let xlsx-sheets(xlsx) = {
+  let data = p.get_sheets(xlsx)
+  let parsed = if sys.version < version(0, 13, 0) {
+    toml.decode(data)
+  } else {
+    toml(data)
+  }
+  parsed.sheets
+}
+
 /// Parse the xlsx file content and return the table.
 ///
 /// - xlsx (bytes): Pass the xlsx file content by `read("path/to/file.xlsx", encoding: none)`.
@@ -245,13 +251,16 @@
 /// - sheet-index (integer): The index of the sheet to be parsed.
 /// - sheet-name (string): The name of the sheet to be parsed (alternative to sheet-index).
 /// - selected-cols (string): Comma-separated list of columns to include (e.g., "A,C,F").
+/// - row-range (array): A tuple of (start, end) row numbers to include (1-based, inclusive).
+/// - skip-hidden (boolean): Whether to skip hidden rows and columns. Default is `false`.
+/// - cell-transform (function): A callback `(row, col, content) => content` to transform cell content.
 /// - parse-table-style (boolean): Whether to parse the table style(like column width and row height).
 /// - parse-alignment (boolean): Whether to parse the cell alignment.
 /// - parse-stroke (boolean): Whether to parse the cell border.
 /// - parse-fill (boolean): Whether to parse the cell fill color.
 /// - parse-font (boolean): Whether to parse the cell font style.
 /// - parse-header (boolean): Whether to parse the header row.
-/// - apprend-args (arguments): Other arguments for the table.
+/// - append-args (arguments): Other arguments for the table.
 /// -> table
 #let xlsx-parser(
   xlsx,
@@ -259,6 +268,9 @@
   sheet-index: 0,
   sheet-name: none,
   selected-cols: none,
+  row-range: none,
+  skip-hidden: false,
+  cell-transform: none,
   parse-table-style: true,
   parse-alignment: true,
   parse-stroke: true,
@@ -279,6 +291,13 @@
     ""
   }
 
+  // Convert row-range to string "start,end" or empty
+  let row_range_str = if row-range != none {
+    str(row-range.at(0)) + "," + str(row-range.at(1))
+  } else {
+    ""
+  }
+
   let data = p.to_typst(
     xlsx,
     bytes(str(sheet-index)),
@@ -288,8 +307,9 @@
     bytes(if parse-fill { "true" } else { "false" }),
     bytes(if parse-font { "true" } else { "false" }),
     bytes(columns_str),
+    bytes(row_range_str),
+    bytes(if skip-hidden { "true" } else { "false" }),
   )
-  // toml(data)
   parse_excel_table(
     if sys.version < version(0, 13, 0) {
       toml.decode(data)
@@ -302,6 +322,7 @@
     parse-stroke: parse-stroke,
     parse-formatted-cell: parse-formatted-cell,
     eval-as-markup: eval-as-markup,
+    cell-transform: cell-transform,
     ..append-args,
   )
 }

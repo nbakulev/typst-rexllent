@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use umya_spreadsheet::Worksheet;
 
 use crate::utils::parse_cell_reference;
@@ -64,4 +65,28 @@ pub fn get_row_heights(worksheet: &Worksheet, max_row: u32, default_height: f64)
         }
     }
     rows
+}
+
+/// Returns a set of hidden row numbers (1-based).
+pub fn get_hidden_rows(worksheet: &Worksheet, max_row: u32) -> HashSet<u32> {
+    let mut hidden = HashSet::new();
+    for row_dim in worksheet.get_row_dimensions() {
+        let row_num = *row_dim.get_row_num();
+        if row_num <= max_row && *row_dim.get_hidden() {
+            hidden.insert(row_num);
+        }
+    }
+    hidden
+}
+
+/// Returns a set of hidden column numbers (1-based).
+pub fn get_hidden_columns(worksheet: &Worksheet, max_col: u32) -> HashSet<u32> {
+    let mut hidden = HashSet::new();
+    for col_dim in worksheet.get_column_dimensions() {
+        let col_num = *col_dim.get_col_num();
+        if col_num <= max_col && *col_dim.get_hidden() {
+            hidden.insert(col_num);
+        }
+    }
+    hidden
 }

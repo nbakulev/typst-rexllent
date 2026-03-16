@@ -1,6 +1,11 @@
 use serde::{Deserialize, Serialize};
 
 #[derive(Serialize, Deserialize)]
+pub struct SheetList {
+    pub sheets: Vec<String>,
+}
+
+#[derive(Serialize, Deserialize)]
 pub struct TableData {
     pub dimensions: TableDimensions,
     pub rows: Vec<RowData>,

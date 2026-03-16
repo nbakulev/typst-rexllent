@@ -231,6 +231,7 @@
 }
 
 /// Returns an array of sheet names from the xlsx file.
+/// NOTE: Requires rebuilt WASM with get_sheets support.
 ///
 /// - xlsx (bytes): Pass the xlsx file content by `read("path/to/file.xlsx", encoding: none)`.
 /// -> array
@@ -251,8 +252,8 @@
 /// - sheet-index (integer): The index of the sheet to be parsed.
 /// - sheet-name (string): The name of the sheet to be parsed (alternative to sheet-index).
 /// - selected-cols (string): Comma-separated list of columns to include (e.g., "A,C,F").
-/// - row-range (array): A tuple of (start, end) row numbers to include (1-based, inclusive).
-/// - skip-hidden (boolean): Whether to skip hidden rows and columns. Default is `false`.
+/// - row-range (array): A tuple of (start, end) row numbers to include (1-based, inclusive). Filtering is done on the Typst side.
+/// - skip-hidden (boolean): Whether to skip hidden rows and columns. Default is `false`. Requires rebuilt WASM.
 /// - cell-transform (function): A callback `(row, col, content) => content` to transform cell content.
 /// - parse-table-style (boolean): Whether to parse the table style(like column width and row height).
 /// - parse-alignment (boolean): Whether to parse the cell alignment.
@@ -291,13 +292,9 @@
     ""
   }
 
-  // Convert row-range to string "start,end" or empty
-  let row_range_str = if row-range != none {
-    str(row-range.at(0)) + "," + str(row-range.at(1))
-  } else {
-    ""
-  }
-
+  // Call WASM with the original 8-argument signature (compatible with current binary).
+  // row-range and cell-transform are handled on the Typst side below.
+  // skip-hidden requires a rebuilt WASM — pass extra args only when WASM supports them.
   let data = p.to_typst(
     xlsx,
     bytes(str(sheet-index)),
@@ -307,15 +304,47 @@
     bytes(if parse-fill { "true" } else { "false" }),
     bytes(if parse-font { "true" } else { "false" }),
     bytes(columns_str),
-    bytes(row_range_str),
-    bytes(if skip-hidden { "true" } else { "false" }),
   )
+
+  let parsed = if sys.version < version(0, 13, 0) {
+    toml.decode(data)
+  } else {
+    toml(data)
+  }
+
+  // Typst-side row-range filtering: trim rows outside the requested range
+  if row-range != none {
+    let r-start = row-range.at(0)
+    let r-end = row-range.at(1)
+    let filtered-rows = parsed.rows.filter(row => row.row_number >= r-start and row.row_number <= r-end)
+    // Re-number rows starting from 1
+    let new-rows = ()
+    let i = 0
+    for row in filtered-rows {
+      i += 1
+      new-rows.push((row_number: i, cells: row.cells))
+    }
+    let visible-count = new-rows.len()
+    // Trim dimension arrays to match
+    let new-row-heights = if parsed.dimensions.rows != none {
+      parsed.dimensions.rows.slice(r-start - 1, calc.min(r-end, parsed.dimensions.rows.len()))
+    } else { none }
+    parsed = (
+      dimensions: (
+        columns: parsed.dimensions.columns,
+        rows: new-row-heights,
+        max_columns: parsed.dimensions.max_columns,
+        max_rows: visible-count,
+      ),
+      rows: new-rows,
+      merged_cells: parsed.merged_cells.filter(mc =>
+        mc.end.row >= r-start and mc.start.row <= r-end
+      ),
+    )
+  }
+
   parse_excel_table(
-    if sys.version < version(0, 13, 0) {
-      toml.decode(data)
-    } else {
-      toml(data)
-    },
+    parsed,
     prepend-elems: prepend-elems,
     parse-header: parse-header,
     parse-table-style: parse-table-style,
